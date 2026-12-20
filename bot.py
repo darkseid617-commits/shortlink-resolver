@@ -1,168 +1,146 @@
 import os
-import re
-import socket
-import ipaddress
 from urllib.parse import urlparse
 
-from telegram import Update
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
+
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
     ContextTypes,
     filters
 )
 
-from playwright.async_api import async_playwright
-
 TOKEN = os.getenv("BOT_TOKEN")
 
+sessions = {}
 
-def safe_url(url):
+
+def valid_url(url):
     try:
         p = urlparse(url)
-
-        if p.scheme not in ("http", "https"):
-            return False
-
-        if not p.hostname:
-            return False
-
-        if p.username or p.password:
-            return False
-
-        addresses = socket.getaddrinfo(
-            p.hostname, None
+        return (
+            p.scheme in ("http", "https")
+            and bool(p.hostname)
+            and not p.username
+            and not p.password
         )
-
-        for address in addresses:
-            ip = ipaddress.ip_address(address[4][0])
-
-            if not ip.is_global:
-                return False
-
-        return True
-
     except Exception:
         return False
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🔗 ShortLink Resolver V4\n\n"
-        "Send a URL to inspect its page."
+        "🔗 ShortLink Resolver V5\n\n"
+        "Send me your detected destination URL."
     )
 
 
-async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def receive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     url = update.message.text.strip()
 
-    if not safe_url(url):
-        await update.message.reply_text("❌ Invalid or unsafe URL.")
+    if not valid_url(url):
+        await update.message.reply_text("❌ Invalid URL.")
         return
 
-    msg = await update.message.reply_text(
-        "🔍 V4 is inspecting the page..."
+    chat_id = update.effective_chat.id
+
+    sessions[chat_id] = {
+        "url": url,
+        "waiting": False
+    }
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                "🌐 Open Page",
+                url=url
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "✅ Verification Completed",
+                callback_data="completed"
+            )
+        ]
+    ]
+
+    await update.message.reply_text(
+        "🔗 Link saved!\n\n"
+        f"Current page:\n{url}\n\n"
+        "Open the page and complete any required "
+        "verification yourself.",
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
-    try:
-        async with async_playwright() as p:
 
-            browser = await p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox"]
-            )
+async def completed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-            page = await browser.new_page()
+    query = update.callback_query
+    await query.answer()
 
-            history = []
+    chat_id = query.message.chat_id
 
-            page.on(
-                "framenavigated",
-                lambda frame: history.append(frame.url)
-                if frame == page.main_frame else None
-            )
+    if chat_id not in sessions:
+        await query.message.reply_text("No active link session.")
+        return
 
-            await page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=30000
-            )
+    sessions[chat_id]["waiting"] = True
 
-            await page.wait_for_timeout(4000)
+    await query.message.reply_text(
+        "✅ Great!\n\n"
+        "Send me the resulting URL from your browser."
+    )
 
-            title = await page.title()
-            current_url = page.url
 
-            buttons = await page.locator(
-                "button, input[type=submit], input[type=button]"
-            ).evaluate_all("""
-                els => els.map(e =>
-                    (e.innerText || e.value || '').trim()
-                ).filter(Boolean).slice(0, 15)
-            """)
+async def final_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-            links = await page.locator(
-                "a[href]"
-            ).evaluate_all("""
-                els => els.map(e => ({
-                    text: e.innerText.trim(),
-                    url: e.href
-                })).filter(e =>
-                    e.url.startsWith('http')
-                ).slice(0, 10)
-            """)
+    chat_id = update.effective_chat.id
 
-            forms = await page.locator(
-                "form"
-            ).count()
-
-            timers = await page.locator(
-                "time, [id*=timer i], [class*=timer i], "
-                "[id*=countdown i], [class*=countdown i]"
-            ).evaluate_all("""
-                els => els.map(e =>
-                    e.innerText.trim()
-                ).filter(Boolean).slice(0, 5)
-            """)
-
-            await browser.close()
-
-        result = (
-            "✅ V4 INSPECTION COMPLETE\n\n"
-            f"📄 Page: {title[:120]}\n\n"
-            f"🔗 Current URL:\n{current_url}\n\n"
-            f"🔄 Redirects: {len(history)}\n"
-            f"📝 Forms: {forms}\n"
+    if chat_id not in sessions:
+        await update.message.reply_text(
+            "Send a link first."
         )
+        return
 
-        result += "\n🔘 BUTTONS:\n"
-
-        result += "\n".join(
-            f"• {b[:70]}" for b in buttons
-        ) or "None detected"
-
-        result += "\n\n⏱️ TIMERS:\n"
-
-        result += "\n".join(
-            f"• {t[:70]}" for t in timers
-        ) or "None detected"
-
-        result += "\n\n🌐 LINKS:\n"
-
-        for item in links:
-            result += (
-                f"\n• {item['text'][:50] or 'Link'}\n"
-                f"{item['url'][:180]}\n"
-            )
-
-        await msg.edit_text(result[:4000])
-
-    except Exception as e:
-        await msg.edit_text(
-            f"⚠️ Inspection error:\n{str(e)[:250]}"
+    if not sessions[chat_id]["waiting"]:
+        await update.message.reply_text(
+            "First open your page and press Verification Completed."
         )
+        return
+
+    url = update.message.text.strip()
+
+    if not valid_url(url):
+        await update.message.reply_text(
+            "❌ Please send a valid HTTP/HTTPS URL."
+        )
+        return
+
+    sessions[chat_id]["url"] = url
+    sessions[chat_id]["waiting"] = False
+
+    await update.message.reply_text(
+        "🎉 URL received!\n\n"
+        f"🔗 Final URL:\n{url}\n\n"
+        "This confirms the URL format, not that "
+        "the destination is accessible."
+    )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    sessions.pop(update.effective_chat.id, None)
+
+    await update.message.reply_text(
+        "Session cleared."
+    )
 
 
 def main():
@@ -170,16 +148,35 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("cancel", cancel))
+
+    app.add_handler(
+        CallbackQueryHandler(
+            completed,
+            pattern="^completed$"
+        )
+    )
 
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            resolve
+            receive_link
         )
+    )
+
+    # Replace the text handler with a state-aware handler
+    app.handlers[0] = app.handlers[0]
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            final_url
+        ),
+        group=1
     )
 
     app.run_polling()
 
 
 if __name__ == "__main__":
-    main()
+    
