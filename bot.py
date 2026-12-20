@@ -1,4 +1,5 @@
 import os
+import logging
 from urllib.parse import urlparse
 
 from telegram import (
@@ -16,42 +17,75 @@ from telegram.ext import (
     filters
 )
 
+# CONFIGURATION
+
 TOKEN = os.getenv("BOT_TOKEN")
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+
+logger = logging.getLogger(__name__)
 
 sessions = {}
 
 
+# URL VALIDATION
+
 def valid_url(url):
     try:
-        p = urlparse(url)
+        parsed = urlparse(url)
+
         return (
-            p.scheme in ("http", "https")
-            and bool(p.hostname)
-            and not p.username
-            and not p.password
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and not parsed.username
+            and not parsed.password
         )
+
     except Exception:
         return False
 
 
+# START
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     await update.message.reply_text(
-        "🔗 ShortLink Resolver V5\n\n"
-        "Send me your detected destination URL."
+        "🔗 SHORTLINK RESOLVER V5\n\n"
+        "Welcome!\n\n"
+        "Send me a shortened URL to inspect."
     )
 
 
+# CANCEL
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    sessions.pop(update.effective_user.id, None)
+
+    await update.message.reply_text(
+        "❌ Session cancelled."
+    )
+
+
+# RECEIVE LINK
+
 async def receive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
+    user_id = update.effective_user.id
     url = update.message.text.strip()
 
     if not valid_url(url):
-        await update.message.reply_text("❌ Invalid URL.")
+
+        await update.message.reply_text(
+            "❌ Invalid URL.\n"
+            "Send a valid HTTP or HTTPS link."
+        )
         return
 
-    chat_id = update.effective_chat.id
-
-    sessions[chat_id] = {
+    sessions[user_id] = {
         "url": url,
         "waiting": False
     }
@@ -68,114 +102,192 @@ async def receive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "✅ Verification Completed",
                 callback_data="completed"
             )
+        ],
+        [
+            InlineKeyboardButton(
+                "❌ Cancel",
+                callback_data="cancel"
+            )
         ]
     ]
 
     await update.message.reply_text(
-        "🔗 Link saved!\n\n"
-        f"Current page:\n{url}\n\n"
+        "✅ LINK SAVED\n\n"
+        f"🔗 Current URL:\n{url}\n\n"
         "Open the page and complete any required "
-        "verification yourself.",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "verification normally.\n\n"
+        "Return here when finished.",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        disable_web_page_preview=True
     )
 
+
+# VERIFICATION COMPLETED
 
 async def completed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     query = update.callback_query
+
     await query.answer()
 
-    chat_id = query.message.chat_id
+    user_id = query.from_user.id
 
-    if chat_id not in sessions:
-        await query.message.reply_text("No active link session.")
+    if user_id not in sessions:
+
+        await query.message.reply_text(
+            "No active session. Send a URL first."
+        )
         return
 
-    sessions[chat_id]["waiting"] = True
+    sessions[user_id]["waiting"] = True
 
     await query.message.reply_text(
-        "✅ Great!\n\n"
-        "Send me the resulting URL from your browser."
+        "✅ Verification marked as completed.\n\n"
+        "Send the resulting URL from your browser."
     )
 
+
+# FINAL URL
 
 async def final_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    chat_id = update.effective_chat.id
-
-    if chat_id not in sessions:
-        await update.message.reply_text(
-            "Send a link first."
-        )
-        return
-
-    if not sessions[chat_id]["waiting"]:
-        await update.message.reply_text(
-            "First open your page and press Verification Completed."
-        )
-        return
-
+    user_id = update.effective_user.id
     url = update.message.text.strip()
 
-    if not valid_url(url):
+    if user_id not in sessions:
+
         await update.message.reply_text(
-            "❌ Please send a valid HTTP/HTTPS URL."
+            "Send a URL first using /start."
         )
         return
 
-    sessions[chat_id]["url"] = url
-    sessions[chat_id]["waiting"] = False
+    if not sessions[user_id]["waiting"]:
+
+        await update.message.reply_text(
+            "First open the saved page and press "
+            "'Verification Completed'."
+        )
+        return
+
+    if not valid_url(url):
+
+        await update.message.reply_text(
+            "❌ Invalid URL."
+        )
+        return
+
+    sessions[user_id]["url"] = url
+    sessions[user_id]["waiting"] = False
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                "🔗 Open Final URL",
+                url=url
+            )
+        ]
+    ]
 
     await update.message.reply_text(
-        "🎉 URL received!\n\n"
-        f"🔗 Final URL:\n{url}\n\n"
-        "This confirms the URL format, not that "
-        "the destination is accessible."
+        "🎉 FINAL URL RECEIVED!\n\n"
+        f"🔗 {url}\n\n"
+        "URL format validated successfully.",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        disable_web_page_preview=True
     )
 
 
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# MESSAGE ROUTER
 
-    sessions.pop(update.effective_chat.id, None)
+async def route(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    await update.message.reply_text(
-        "Session cleared."
+    user_id = update.effective_user.id
+
+    if (
+        user_id in sessions
+        and sessions[user_id]["waiting"]
+    ):
+
+        await final_url(update, context)
+
+    else:
+
+        await receive_link(update, context)
+
+
+# BUTTON HANDLER
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    query = update.callback_query
+
+    if query.data == "completed":
+
+        await completed(update, context)
+
+    elif query.data == "cancel":
+
+        await query.answer()
+
+        sessions.pop(query.from_user.id, None)
+
+        await query.message.reply_text(
+            "❌ Session cancelled."
+        )
+
+
+# ERROR HANDLER
+
+async def error_handler(update, context):
+
+    logger.error(
+        "Telegram error: %s",
+        context.error
     )
 
+
+# MAIN
 
 def main():
 
+    if not TOKEN:
+
+        raise RuntimeError(
+            "BOT_TOKEN environment variable is missing."
+        )
+
     app = Application.builder().token(TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(
+        CommandHandler("start", start)
+    )
 
     app.add_handler(
-        CallbackQueryHandler(
-            completed,
-            pattern="^completed$"
-        )
+        CommandHandler("cancel", cancel)
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(button_handler)
     )
 
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            receive_link
+            route
         )
     )
 
-    # Replace the text handler with a state-aware handler
-    app.handlers[0] = app.handlers[0]
+    app.add_error_handler(error_handler)
 
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            final_url
-        ),
-        group=1
+    logger.info(
+        "ShortLink Resolver V5 starting..."
     )
 
-    app.run_polling()
+    app.run_polling(
+        drop_pending_updates=True
+    )
 
 
-    
+if __name__ == "__main__":
+
+    main()
