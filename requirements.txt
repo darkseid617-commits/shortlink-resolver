@@ -1,4 +1,5 @@
 python-telegram-bot==21.10
-httpx
-beautifulsoup4
+fastapi
+uvicorn
 playwright
+python-dotenv
