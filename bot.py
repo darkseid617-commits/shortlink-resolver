@@ -1,4 +1,7 @@
 import os
+import re
+import socket
+import ipaddress
 from urllib.parse import urlparse
 
 from telegram import Update
@@ -9,34 +12,70 @@ from telegram.ext import (
     ContextTypes,
     filters
 )
+
 from playwright.async_api import async_playwright
 
 TOKEN = os.getenv("BOT_TOKEN")
 
+
+def safe_url(url):
+    try:
+        p = urlparse(url)
+
+        if p.scheme not in ("http", "https"):
+            return False
+
+        if not p.hostname:
+            return False
+
+        if p.username or p.password:
+            return False
+
+        addresses = socket.getaddrinfo(
+            p.hostname, None
+        )
+
+        for address in addresses:
+            ip = ipaddress.ip_address(address[4][0])
+
+            if not ip.is_global:
+                return False
+
+        return True
+
+    except Exception:
+        return False
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🔗 ShortLink Resolver V3\n\n"
-        "Send a shortened URL to inspect it."
+        "🔗 ShortLink Resolver V4\n\n"
+        "Send a URL to inspect its page."
     )
 
-async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    url = update.message.text.strip()
-    parsed = urlparse(url)
 
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        await update.message.reply_text("Invalid URL.")
+async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    url = update.message.text.strip()
+
+    if not safe_url(url):
+        await update.message.reply_text("❌ Invalid or unsafe URL.")
         return
 
-    msg = await update.message.reply_text("🔍 Inspecting link...")
+    msg = await update.message.reply_text(
+        "🔍 V4 is inspecting the page..."
+    )
 
     try:
         async with async_playwright() as p:
+
             browser = await p.chromium.launch(
                 headless=True,
                 args=["--no-sandbox"]
             )
 
             page = await browser.new_page()
+
             history = []
 
             page.on(
@@ -51,76 +90,96 @@ async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 timeout=30000
             )
 
-            await page.wait_for_timeout(5000)
+            await page.wait_for_timeout(4000)
 
             title = await page.title()
-            final_url = page.url
+            current_url = page.url
 
-            links = await page.locator("a[href]").evaluate_all(
-                """elements => elements.map(a => ({
-                    text: a.innerText.trim(),
-                    url: a.href
-                })).filter(a => a.url.startsWith('http'))
-                .slice(0, 15)"""
-            )
+            buttons = await page.locator(
+                "button, input[type=submit], input[type=button]"
+            ).evaluate_all("""
+                els => els.map(e =>
+                    (e.innerText || e.value || '').trim()
+                ).filter(Boolean).slice(0, 15)
+            """)
 
-            text_content = (
-                await page.locator("body").inner_text()
-            ).lower()
+            links = await page.locator(
+                "a[href]"
+            ).evaluate_all("""
+                els => els.map(e => ({
+                    text: e.innerText.trim(),
+                    url: e.href
+                })).filter(e =>
+                    e.url.startsWith('http')
+                ).slice(0, 10)
+            """)
 
-            verification_words = [
-                "captcha",
-                "verify you are human",
-                "human verification",
-                "complete verification",
-                "subscribe to continue"
-            ]
+            forms = await page.locator(
+                "form"
+            ).count()
 
-            detected = [
-                word for word in verification_words
-                if word in text_content
-            ]
+            timers = await page.locator(
+                "time, [id*=timer i], [class*=timer i], "
+                "[id*=countdown i], [class*=countdown i]"
+            ).evaluate_all("""
+                els => els.map(e =>
+                    e.innerText.trim()
+                ).filter(Boolean).slice(0, 5)
+            """)
 
             await browser.close()
 
         result = (
-            "✅ V3 Inspection Complete\n\n"
-            f"📄 Page: {title[:150]}\n\n"
-            f"🔗 Current URL:\n{final_url}\n\n"
-            f"🔄 Redirects recorded: {len(history)}\n"
+            "✅ V4 INSPECTION COMPLETE\n\n"
+            f"📄 Page: {title[:120]}\n\n"
+            f"🔗 Current URL:\n{current_url}\n\n"
+            f"🔄 Redirects: {len(history)}\n"
+            f"📝 Forms: {forms}\n"
         )
 
-        if detected:
+        result += "\n🔘 BUTTONS:\n"
+
+        result += "\n".join(
+            f"• {b[:70]}" for b in buttons
+        ) or "None detected"
+
+        result += "\n\n⏱️ TIMERS:\n"
+
+        result += "\n".join(
+            f"• {t[:70]}" for t in timers
+        ) or "None detected"
+
+        result += "\n\n🌐 LINKS:\n"
+
+        for item in links:
             result += (
-                "\n⚠️ Possible verification detected:\n"
-                + ", ".join(detected)
+                f"\n• {item['text'][:50] or 'Link'}\n"
+                f"{item['url'][:180]}\n"
             )
-
-        if links:
-            result += "\n\n🌐 Publicly accessible links:\n"
-
-            for item in links:
-                result += (
-                    f"\n• {item['text'][:50] or 'Link'}\n"
-                    f"{item['url'][:250]}\n"
-                )
 
         await msg.edit_text(result[:4000])
 
     except Exception as e:
         await msg.edit_text(
-            f"⚠️ Inspection failed:\n{str(e)[:300]}"
+            f"⚠️ Inspection error:\n{str(e)[:250]}"
         )
 
+
 def main():
+
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+
     app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, resolve)
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            resolve
+        )
     )
 
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
