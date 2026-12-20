@@ -178,5 +178,4 @@ def main():
     app.run_polling()
 
 
-if __name__ == "__main__":
     
