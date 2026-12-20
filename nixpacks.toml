@@ -1,0 +1,11 @@
+here[phases.setup]
+nixPkgs = ["python311", "chromium"]
+
+[phases.install]
+cmds = [
+  "pip install -r requirements.txt",
+  "playwright install chromium"
+]
+
+[start]
+cmd = "python bot.py"
